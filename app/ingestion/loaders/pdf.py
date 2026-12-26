@@ -1,11 +1,25 @@
 import io
+import time
 import logfire
+from google.api_core.exceptions import (
+    DeadlineExceeded,
+    InternalServerError,
+    ResourceExhausted,
+    ServiceUnavailable,
+)
 from pypdf import PdfReader, PdfWriter
 from google.cloud import documentai
 from app.config import settings
 
 client = documentai.DocumentProcessorServiceClient()
 MAX_PAGES_PER_REQUEST = 15
+RETRYABLE_ERRORS = (
+    DeadlineExceeded,
+    InternalServerError,
+    ResourceExhausted,
+    ServiceUnavailable,
+)
+
 
 def parse_pdf(file_path: str):
     """
@@ -19,34 +33,33 @@ def parse_pdf(file_path: str):
             logfire.info(f"Total pages: {total_pages}")
 
             name = client.processor_path(
-                settings.PROJECT_ID, 
-                settings.GCP_DOC_AI_LOCATION, 
-                settings.GCP_DOC_AI_PROCESSOR_ID
+                settings.PROJECT_ID,
+                settings.GCP_DOC_AI_LOCATION,
+                settings.GCP_DOC_AI_PROCESSOR_ID,
             )
 
             full_text = ""
 
-            # If small enough, process entirely
             if total_pages <= MAX_PAGES_PER_REQUEST:
                 with open(file_path, "rb") as f:
                     image_content = f.read()
                 full_text = process_document_chunk(image_content, name)
             else:
-                # Split into chunks of MAX_PAGES_PER_REQUEST
-                logfire.info(f"PDF exceeds {MAX_PAGES_PER_REQUEST} pages. Splitting into chunks...")
-                
+                logfire.info(
+                    f"PDF exceeds {MAX_PAGES_PER_REQUEST} pages. Splitting into chunks..."
+                )
+
                 for i in range(0, total_pages, MAX_PAGES_PER_REQUEST):
                     writer = PdfWriter()
                     chunk_end = min(i + MAX_PAGES_PER_REQUEST, total_pages)
-                    
+
                     for page_num in range(i, chunk_end):
                         writer.add_page(reader.pages[page_num])
-                    
-                    # Write chunk to bytes
+
                     with io.BytesIO() as bytes_stream:
                         writer.write(bytes_stream)
                         chunk_bytes = bytes_stream.getvalue()
-                        
+
                     with logfire.span(f"Processing pages {i+1} to {chunk_end}"):
                         chunk_text = process_document_chunk(chunk_bytes, name)
                         full_text += chunk_text + "\n"
@@ -54,7 +67,9 @@ def parse_pdf(file_path: str):
             if not full_text.strip():
                 logfire.warning(f"⚠️ Document AI returned empty text for {file_path}")
             else:
-                logfire.info(f"✅ Document AI successfully parsed {len(full_text)} characters")
+                logfire.info(
+                    f"✅ Document AI successfully parsed {len(full_text)} characters"
+                )
 
             return full_text
 
@@ -65,16 +80,28 @@ def parse_pdf(file_path: str):
 
 
 def process_document_chunk(image_content: bytes, name: str) -> str:
-    """Helper function to send a specific byte chunk to Document AI"""
+    """Helper function to send a specific byte chunk to Document AI with retries."""
     raw_document = documentai.RawDocument(
-        content=image_content, 
-        mime_type="application/pdf"
+        content=image_content,
+        mime_type="application/pdf",
     )
 
     request = documentai.ProcessRequest(
-        name=name, 
-        raw_document=raw_document
+        name=name,
+        raw_document=raw_document,
     )
 
-    result = client.process_document(request=request)
-    return result.document.text
+    max_retries = 4
+    base_delay = 2.0
+    for attempt in range(max_retries):
+        try:
+            result = client.process_document(request=request)
+            return result.document.text
+        except RETRYABLE_ERRORS as e:
+            if attempt == max_retries - 1:
+                raise
+            delay = base_delay * (2 ** attempt)
+            logfire.warning(
+                f"Document AI transient error ({e}); retrying in {delay:.0f}s..."
+            )
+            time.sleep(delay)

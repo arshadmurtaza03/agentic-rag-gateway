@@ -105,10 +105,11 @@ def process_file(file_path: str, filename: str, source_type: str):
                         }
                     ))
                 
-                qdrant_client.upsert(
-                    collection_name=settings.QDRANT_COLLECTION,
-                    points=points
-                )
+                for start in range(0, len(points), 100):
+                    qdrant_client.upsert(
+                        collection_name=settings.QDRANT_COLLECTION,
+                        points=points[start:start + 100]
+                    )
                 logfire.info(f"✨ Indexed {len(points)} points to Qdrant")
 
         except Exception as e:
